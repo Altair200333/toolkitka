@@ -21,6 +21,7 @@ Coding agents are tireless, capable, and completely oblivious to their own rate 
 
 - **uzalka** sits in the system tray and shows how much of your Claude Code and Codex quota is used.
 - **claude-router** wraps `claude.exe` and routes chats across your Claude accounts automatically.
+- **codex-router** does the same for Codex: a drop-in `codex.exe` that also multiplexes T3 Code's `codex app-server` across accounts.
 - **chat-history-mcp** keeps a local searchable archive of your past chats so the agent can look things up itself.
 
 ```text
@@ -72,6 +73,17 @@ your app -- starts "claude.exe" --> claude-router
 - Copies session transcripts across account folders on switch, backing up overwritten files and refusing to overwrite any copy that has newer turns.
 - Rewrites mid-turn rate-limit notices to "resets in 90 s" when another account has room, letting T3 Code's `autoResumeLimitedThreads` automatically resume the thread on the next account.
 - Uses Windows Job Objects and handle inheritance rules so background shell commands (builds, long jobs) survive account switches without holding pipes open, while dead or logged-out accounts are skipped automatically.
+
+### codex-router (the dispatcher, Codex edition)
+
+A drop-in `codex.exe` for several Codex (ChatGPT) accounts, built like `claude-router`. Direct CLI runs (`codex exec`, `codex resume <id>`) pick an account and copy the thread's rollout file there; in `app-server` mode (what T3 Code runs) it starts one real app server per account and routes each JSON-RPC request to the one holding the thread.
+
+- New threads go to the account whose weekly quota resets soonest (with at least 20% left); threads stay put while 10% remains.
+- Threads move between turns: unsubscribe, copy the rollout, `thread/resume` on the other account, then the turn starts there.
+- A usage limit mid-turn is reported to T3 as "resets in 15 s" when another account has room, so T3's auto-resume continues the thread on that account.
+- Request ids (including approvals from two app servers) are remapped both ways; `account/*` comes only from the face account.
+
+See `codex-router/README.md`.
 
 ### chat-history-mcp (the memory)
 
@@ -269,6 +281,7 @@ None of these runtime files are tracked by git:
 | uzalka config & hub key | `%APPDATA%\uzalka\config.json` |
 | latest limits snapshot | `%APPDATA%\uzalka\usage.json` |
 | router binary, config, state | `claude-router\bin\claude.exe`, `router.json`, `state\` |
+| codex router binary, config, state | `codex-router\bin\codex.exe`, `codex.cmd`, `router.json`, `state\` |
 | chat archive | `~/.chat-history` (or `CHAT_ARCHIVE_DIR`) |
 | MCP registrations | `<config folder>\.claude.json`, `~/.claude.json`, `~/.codex/config.toml` |
 | autostart entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`Uzalka`) |

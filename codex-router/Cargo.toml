@@ -1,0 +1,21 @@
+[package]
+name = "codex-router"
+version = "0.1.0"
+edition = "2021"
+description = "Runs Codex on the ChatGPT account with the most quota left, moving threads between accounts"
+
+[dependencies]
+serde_json = "1"
+toml = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 2

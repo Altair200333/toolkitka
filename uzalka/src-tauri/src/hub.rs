@@ -258,15 +258,19 @@ fn maybe_refresh(app: &AppHandle) {
     }
 }
 
-/// One entry per real account: hidden ones and twins stay out (T3 merges
-/// by provider + email anyway).
 fn exposed_accounts(app: &AppHandle) -> Vec<AccountUsage> {
     let state: tauri::State<AppState> = app.state();
     let snapshot = state.snapshot.lock().unwrap();
-    snapshot
-        .accounts
+    exposed(&snapshot.accounts)
+}
+
+/// One entry per real account: hidden ones and twins stay out (T3 merges
+/// by provider + email anyway). Only the providers a CLIProxyAPI hub has:
+/// T3 flags any other one as unreadable. `/v0/router/usage` still has all.
+fn exposed(accounts: &[AccountUsage]) -> Vec<AccountUsage> {
+    accounts
         .iter()
-        .filter(|a| !a.hidden && a.duplicate_of.is_none())
+        .filter(|a| !a.hidden && a.duplicate_of.is_none() && matches!(a.kind, Kind::Claude | Kind::Codex))
         .cloned()
         .collect()
 }
@@ -275,6 +279,7 @@ fn provider_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Claude => "claude",
         Kind::Codex => "codex",
+        Kind::Antigravity => "antigravity",
     }
 }
 
@@ -289,12 +294,18 @@ fn auth_file(a: &AccountUsage) -> Value {
         file["email"] = json!(email);
     }
     if a.kind == Kind::Codex {
+        // T3 wants OpenAI's own values: the key is `codex:<account>/<user>` and the plan a badge.
         let mut id_token = Map::new();
-        if let Some(id) = a.account_key.as_deref().and_then(|k| k.strip_prefix("codex:")) {
+        let account_id = a.raw.get("account_id").and_then(Value::as_str).map(str::to_string).or_else(|| {
+            let key = a.account_key.as_deref()?.strip_prefix("codex:")?;
+            Some(key.split('/').next().unwrap_or(key).to_string())
+        });
+        if let Some(id) = account_id {
             id_token.insert("chatgpt_account_id".into(), json!(id));
         }
-        if let Some(plan) = &a.plan {
-            id_token.insert("chatgpt_plan_type".into(), json!(plan.to_lowercase()));
+        let plan = a.raw.get("plan_type").and_then(Value::as_str).map(str::to_string).or_else(|| a.plan.as_ref().map(|p| p.to_lowercase()));
+        if let Some(plan) = plan {
+            id_token.insert("chatgpt_plan_type".into(), json!(plan));
         }
         file["id_token"] = Value::Object(id_token);
     }
@@ -369,6 +380,8 @@ fn codex_body(a: &AccountUsage) -> Value {
             5 * 3600
         } else if w.label == "Weekly" {
             7 * 86400
+        } else if w.label == "Monthly" {
+            30 * 86400
         } else {
             w.label.trim_end_matches('h').parse::<u64>().map(|h| h * 3600).unwrap_or(0)
         };
@@ -409,6 +422,7 @@ mod tests {
             account_key: Some(match kind {
                 Kind::Claude => "claude:uuid".to_string(),
                 Kind::Codex => "codex:acct-1".to_string(),
+                Kind::Antigravity => "antigravity:a@b.c".to_string(),
             }),
             path: "p".into(),
             kind,
@@ -508,6 +522,21 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_stays_out_of_t3_hub_but_in_the_snapshot() {
+        let ag = account(Kind::Antigravity, vec![window("Weekly", Some("weekly_all"), 15.0, Value::Null)], Value::Null);
+        let accounts = vec![
+            account(Kind::Claude, Vec::new(), Value::Null),
+            account(Kind::Codex, Vec::new(), Value::Null),
+            ag,
+        ];
+        let kinds: Vec<Kind> = exposed(&accounts).iter().map(|a| a.kind).collect();
+        assert_eq!(kinds, [Kind::Claude, Kind::Codex]);
+        let snapshot = serde_json::to_value(crate::Snapshot { accounts, ..crate::Snapshot::default() }).unwrap();
+        assert_eq!(snapshot["accounts"][2]["kind"], json!("antigravity"));
+        assert_eq!(snapshot["accounts"][2]["windows"][0]["label"], json!("Weekly"));
+    }
+
+    #[test]
     fn router_max_age_from_query() {
         assert_eq!(max_age_ms(Some("max_age_ms=60000")), 60_000);
         assert_eq!(max_age_ms(Some("x=1&max_age_ms=0")), 0);
@@ -523,6 +552,14 @@ mod tests {
         assert_eq!(file["provider"], json!("codex"));
         assert_eq!(file["id_token"]["chatgpt_account_id"], json!("acct-1"));
         assert_eq!(file["id_token"]["chatgpt_plan_type"], json!("max 20x"));
+        let mut seat = account(Kind::Codex, Vec::new(), Value::Null);
+        seat.account_key = Some("codex:ws-1/user-1".into());
+        seat.plan = Some("Business ProLite".into());
+        assert_eq!(auth_file(&seat)["id_token"]["chatgpt_account_id"], json!("ws-1"));
+        assert_eq!(auth_file(&seat)["id_token"]["chatgpt_plan_type"], json!("business prolite"));
+        seat.raw = json!({"account_id": "ws-raw", "plan_type": "self_serve_business_prolite"});
+        assert_eq!(auth_file(&seat)["id_token"]["chatgpt_account_id"], json!("ws-raw"));
+        assert_eq!(auth_file(&seat)["id_token"]["chatgpt_plan_type"], json!("self_serve_business_prolite"));
         let claude = auth_file(&account(Kind::Claude, Vec::new(), Value::Null));
         assert!(claude.get("id_token").is_none());
 

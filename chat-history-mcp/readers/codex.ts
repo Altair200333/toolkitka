@@ -82,7 +82,8 @@ export function discoverCodexGenerations(root: SourceRootDef): GenerationInfo[] 
       // never descend into dot-dirs: ~/.codex/.tmp holds ~88k non-transcript files
       if (entry.name.startsWith('.')) continue;
       const abs = join(dir, entry.name);
-      if (entry.isDirectory()) walk(abs, `${rel}/${entry.name}`);
+      const isDir = entry.isDirectory() || (entry.isSymbolicLink() && (() => { try { return statSync(abs).isDirectory(); } catch { return false; } })());
+      if (isDir) walk(abs, `${rel}/${entry.name}`);
       else if (entry.isFile() && entry.name.endsWith('.jsonl')) addFile(abs, `${rel}/${entry.name}`);
     }
   };

@@ -334,6 +334,8 @@ body {
 .brand-anthropic svg { fill: #fff; }
 .brand-openai { background: linear-gradient(135deg, #f4f4f4, #cfcfcf); }
 .brand-openai svg { fill: #111; }
+.brand-antigravity { background: linear-gradient(135deg, #4c8dff, #7b5cff); }
+.brand-antigravity svg { fill: #fff; }
 .settings-item .acc-name { font-size: 11.5px; flex-shrink: 0; overflow: visible; }
 .settings-item .plan-badge { font-size: 9.5px; }
 .settings-item .path { flex: 1; color: var(--text4); font-size: 10px; line-height: 1; font-family: Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }

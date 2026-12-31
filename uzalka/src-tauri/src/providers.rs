@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -232,10 +232,57 @@ fn jwt_exp_seconds(token: &str) -> Option<u64> {
 fn window_label(seconds: u64, prefix: &str) -> String {
     if seconds <= 6 * 3600 {
         format!("{prefix}Session (5h)")
+    } else if seconds >= 25 * 86400 {
+        // Free plans get a 30-day window.
+        format!("{prefix}Monthly")
     } else if seconds >= 6 * 86400 {
         format!("{prefix}Weekly")
     } else {
         format!("{prefix}{}h", seconds / 3600)
+    }
+}
+
+/// The window kind routers read (`session`, `weekly_all`, `monthly`), by its length.
+fn codex_window_kind(seconds: u64) -> Option<String> {
+    if seconds <= 6 * 3600 {
+        Some("session".into())
+    } else if seconds >= 25 * 86400 {
+        Some("monthly".into())
+    } else if seconds >= 6 * 86400 {
+        Some("weekly_all".into())
+    } else {
+        None
+    }
+}
+
+/// `plan_type` of the ChatGPT usage answer as a badge: `self_serve_business_prolite` -> `Business ProLite`.
+fn codex_plan_name(plan: &str) -> String {
+    match plan {
+        "self_serve_business_prolite" => "Business ProLite".into(),
+        "business" => "Business".into(),
+        "enterprise" => "Enterprise".into(),
+        "team" => "Team".into(),
+        "pro" => "Pro".into(),
+        "plus" => "Plus".into(),
+        "free" => "Free".into(),
+        other => other
+            .split('_')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut c = w.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// A refused token means this dir's login is dead: said so in the words `login_error` and the routers know.
+fn usage_http_error(status: u16) -> String {
+    if status == 401 || status == 403 {
+        format!("usage: HTTP {status} — sign in to Codex with this account")
+    } else {
+        format!("usage: HTTP {status}")
     }
 }
 
@@ -311,7 +358,7 @@ pub async fn fetch_codex(client: &reqwest::Client, dir: &Path) -> Result<Provide
     }
     let resp = req.send().await.map_err(|e| format!("usage: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("usage: HTTP {}", resp.status().as_u16()));
+        return Err(usage_http_error(resp.status().as_u16()));
     }
     let data: Value = resp.json().await.map_err(|e| format!("usage: {e}"))?;
 
@@ -328,7 +375,7 @@ pub async fn fetch_codex(client: &reqwest::Client, dir: &Path) -> Result<Provide
         windows.push(UsageWindow {
             label: window_label(secs, prefix),
             percent,
-            kind: None,
+            kind: codex_window_kind(secs),
             scope: None,
             resets_at: w.get("reset_at").cloned().unwrap_or(Value::Null),
         });
@@ -345,12 +392,7 @@ pub async fn fetch_codex(client: &reqwest::Client, dir: &Path) -> Result<Provide
     }
 
     let email = data.get("email").and_then(Value::as_str).map(String::from);
-    let plan = data.get("plan_type").and_then(Value::as_str).map(|p| {
-        let mut c = p.chars();
-        c.next()
-            .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-            .unwrap_or_default()
-    });
+    let plan = data.get("plan_type").and_then(Value::as_str).map(codex_plan_name);
     let credits = data
         .pointer("/credits/balance")
         .and_then(Value::as_str)
@@ -359,6 +401,415 @@ pub async fn fetch_codex(client: &reqwest::Client, dir: &Path) -> Result<Provide
         .map(|b| format!("{b:.0}"));
 
     Ok(ProviderUsage { email, plan, credits, windows, raw: data })
+}
+
+// ----------------------------------------------------------- Antigravity ----
+
+const AGY_TIMEOUT: Duration = Duration::from_secs(25);
+const LOAD_CODE_ASSIST: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+/// What `agy` reads from the parent env and must not see (same list as T3 Code's usage probe).
+const AGY_SCRUBBED_ENV: [&str; 18] = [
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI", "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH", "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE", "BROWSER", "PYTHONUNBUFFERED",
+    "ELECTRON_RUN_AS_NODE", "CHROME_CRASHPAD_PIPE_NAME",
+];
+const RETRIEVE_USER_QUOTA: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
+const AGY_USER_AGENT: &str = "antigravity/1.5.26 windows/amd64";
+/// The Gemini buckets of `agy usage --json`, in card order: (bucket id, label, kind).
+/// Only Gemini: the "Claude and GPT models" buckets are left out of Antigravity cards.
+const AGY_WINDOWS: [(&str, &str, &str); 2] = [
+    ("gemini-5h", "Session (5h)", "session"),
+    ("gemini-weekly", "Weekly", "weekly_all"),
+];
+/// A Gemini quota resetting later than this is the weekly window, else the 5-hour one.
+const SESSION_MAX_SECS: i64 = 6 * 3600;
+
+/// The isolated HOME one `agy usage` runs in; removed even when the run fails or times out.
+struct AgyHome(std::path::PathBuf);
+
+impl Drop for AgyHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const AGY_EXE: &str = if cfg!(windows) { "agy.exe" } else { "agy" };
+
+/// T3 pins an ACP build. Its 1.5.26 rejects some paid accounts on the free-tier
+/// check, while standalone 1.6.6 reports both windows for the same profile.
+fn agy_order(
+    configured: Option<&Path>,
+    standalone: Option<&Path>,
+    bundled: Option<&Path>,
+) -> (PathBuf, Option<PathBuf>) {
+    if let Some(pinned) = configured {
+        return (pinned.to_owned(), None);
+    }
+    if let Some(installed) = standalone {
+        return (installed.to_owned(), bundled.filter(|&p| p != installed).map(Path::to_owned));
+    }
+    (bundled.unwrap_or(Path::new(AGY_EXE)).to_owned(), None)
+}
+
+fn find_agy(configured: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
+    let standalone = if cfg!(windows) {
+        dirs::data_local_dir().map(|d| d.join("agy").join("bin").join(AGY_EXE))
+    } else {
+        dirs::home_dir().map(|h| h.join(".local").join("bin").join(AGY_EXE))
+    };
+    agy_order(
+        configured.filter(|p| p.is_file()),
+        standalone.as_deref().filter(|p| p.is_file()),
+        bundled_agy().as_deref(),
+    )
+}
+
+fn bundled_agy() -> Option<PathBuf> {
+    let subdirs = |dir: PathBuf| -> Vec<PathBuf> {
+        fs::read_dir(dir).map(|it| it.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
+    };
+    if let Some(home) = dirs::home_dir() {
+        let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for platform in subdirs(home.join(".t3").join("tools").join("antigravity-acp")) {
+            let active = fs::read_to_string(platform.join("active.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("releaseId").and_then(Value::as_str).map(str::to_string));
+            if let Some(bin) = active.map(|id| platform.join("versions").join(id).join(AGY_EXE)).filter(|p| p.is_file()) {
+                return Some(bin);
+            }
+            for version in subdirs(platform.join("versions")) {
+                let bin = version.join(AGY_EXE);
+                if let Ok(modified) = fs::metadata(&bin).and_then(|m| m.modified()) {
+                    found.push((modified, bin));
+                }
+            }
+        }
+        if let Some((_, bin)) = found.into_iter().max_by_key(|(t, _)| *t) {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+/// A failed `agy usage`, in words `login_error` (main.rs) knows when it is a dead login.
+fn agy_error(output: &str) -> String {
+    let low = output.to_lowercase();
+    if ["not logged in", "unauthenticated", "invalid_grant", "sign in", "oauth token"].iter().any(|k| low.contains(k)) {
+        return "not signed in — connect account in T3 Code".into();
+    }
+    if low.contains("not currently available in your location") {
+        return "Antigravity refused this account: not available in your location".into();
+    }
+    let line = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no output");
+    let line = line.strip_prefix("Error: ").unwrap_or(line);
+    let short: String = line.chars().take(160).collect();
+    format!("agy usage: {short}")
+}
+
+/// Windows of `agy usage --json`. A bucket nobody used yet reports `reset_time`
+/// 1970-01-01 — that is "no reset scheduled", not "resets now".
+fn antigravity_windows(data: &Value) -> Vec<UsageWindow> {
+    let buckets: Vec<&Value> = data
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.get("buckets").and_then(Value::as_array))
+        .flatten()
+        .collect();
+    AGY_WINDOWS
+        .iter()
+        .filter_map(|&(id, label, kind)| {
+            let bucket = buckets.iter().find(|b| b.get("id").and_then(Value::as_str) == Some(id))?;
+            let reset = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty() && !t.starts_with("1970-"));
+            // proto3 JSON drops a zero `remaining_fraction`: a used-up bucket (it has a reset time)
+            let remaining = match bucket.get("remaining_fraction").and_then(Value::as_f64) {
+                Some(f) if f.is_finite() => f,
+                None if reset.is_some() => 0.0,
+                _ => return None,
+            };
+            Some(gemini_window(label, kind, remaining, reset))
+        })
+        .collect()
+}
+
+fn gemini_window(label: &str, kind: &str, remaining: f64, reset: Option<&str>) -> UsageWindow {
+    UsageWindow {
+        label: label.into(),
+        percent: (((1.0 - remaining) * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0,
+        kind: Some(kind.into()),
+        scope: Some(json!("gemini")),
+        resets_at: reset.map_or(Value::Null, |t| json!(t)),
+    }
+}
+
+/// Unix seconds of an RFC 3339 time (`2026-12-13T03:10:09Z`, fractions and offsets allowed).
+fn rfc3339_secs(t: &str) -> Option<i64> {
+    let num = |s: &str| s.parse::<i64>().ok();
+    let (date, rest) = t.split_once('T')?;
+    let mut d = date.splitn(3, '-');
+    let (y, m, day) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
+    let (clock, offset) = match rest.find(['Z', 'z', '+', '-']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let mut c = clock.split('.').next()?.splitn(3, ':');
+    let (hh, mm, ss) = (num(c.next()?)?, num(c.next()?)?, num(c.next()?)?);
+    let offset = match offset.chars().next() {
+        Some(sign @ ('+' | '-')) => {
+            let (oh, om) = offset[1..].split_once(':')?;
+            (num(oh)? * 3600 + num(om)? * 60) * if sign == '-' { -1 } else { 1 }
+        }
+        _ => 0,
+    };
+    // days since 1970-01-01 (Howard Hinnant's days_from_civil)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
+}
+
+/// The Gemini window of a `retrieveUserQuota` answer. It has one bucket per model with
+/// only the limit that binds now, so this is either the 5-hour or the weekly window,
+/// told apart by how far away its reset is. All Gemini models share one bucket; the
+/// most used one is taken in case they ever differ.
+fn quota_gemini_window(v: &Value, now_secs: i64) -> Option<UsageWindow> {
+    let (remaining, reset) = v
+        .get("buckets")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|b| b.get("modelId").and_then(Value::as_str).is_some_and(|m| m.starts_with("gemini-")))
+        .filter_map(|b| {
+            let reset = b
+                .get("resetTime")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty() && !t.starts_with("1970-"));
+            // proto3 JSON drops a zero fraction: used up when it has a reset time
+            let remaining = match b.get("remainingFraction").and_then(Value::as_f64) {
+                Some(f) if f.is_finite() => f,
+                None if reset.is_some() => 0.0,
+                _ => return None,
+            };
+            Some((remaining, reset))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let session = reset.and_then(rfc3339_secs).is_some_and(|at| at - now_secs <= SESSION_MAX_SECS);
+    Some(if session {
+        gemini_window("Session (5h)", "session", remaining, reset)
+    } else {
+        gemini_window("Weekly", "weekly_all", remaining, reset)
+    })
+}
+
+/// Plan badge from a `loadCodeAssist` answer: the paid Google AI tier, else the current one.
+fn antigravity_plan(v: &Value) -> Option<String> {
+    let tier = |key: &str| {
+        let t = v.get(key).filter(|t| t.is_object())?;
+        let id = t.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        (!id.is_empty() || !name.is_empty()).then_some((id, name))
+    };
+    if let Some((id, name)) = tier("paidTier") {
+        if id.contains("ultra") || name.contains("Ultra") {
+            return Some("Ultra".into());
+        }
+        if id.contains("pro") || name.contains("Pro") {
+            return Some("Pro".into());
+        }
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    let (id, name) = tier("currentTier")?;
+    if id == "free-tier" {
+        Some("Free".into())
+    } else {
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+/// A client through the instance's own proxy (T3 `environment`), else the shared one.
+fn agy_client(client: &reqwest::Client, env: &[(String, String)]) -> reqwest::Client {
+    let proxy = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]
+        .iter()
+        .find_map(|key| env.iter().find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty()))
+        .map(|(_, v)| v.trim());
+    proxy
+        .and_then(|url| reqwest::Proxy::all(url).ok())
+        .and_then(|p| reqwest::Client::builder().proxy(p).timeout(Duration::from_secs(20)).build().ok())
+        .unwrap_or_else(|| client.clone())
+}
+
+static AGY_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Quota from `agy usage --json` run against a copy of the profile's token (so it never
+/// races the `agy --acp` T3 is running on the same profile), plan from `loadCodeAssist`.
+pub async fn fetch_antigravity(
+    client: &reqwest::Client,
+    dir: &Path,
+    binary: Option<&Path>,
+    env: &[(String, String)],
+) -> Result<ProviderUsage, String> {
+    let token_path = crate::config::antigravity_token(dir).ok_or("oauth token not found — connect account in T3 Code")?;
+    let original = fs::read_to_string(&token_path).map_err(|e| format!("oauth token: {e}"))?;
+    let token: Value = serde_json::from_str(&original).map_err(|e| format!("oauth token: {e}"))?;
+    let email = token.get("id_token_email").and_then(Value::as_str).map(str::to_string);
+
+    let home = AgyHome(std::env::temp_dir().join(format!(
+        "uzalka-agy-{}-{}",
+        std::process::id(),
+        AGY_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )));
+    let cli = home.0.join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(&cli).map_err(|e| format!("agy home: {e}"))?;
+    let copy = cli.join("antigravity-oauth-token");
+    fs::write(&copy, &original).map_err(|e| format!("agy home: {e}"))?;
+
+    let (primary, backup) = find_agy(binary);
+    let first = agy_usage(&primary, &home, env).await;
+    let usage = match backup {
+        Some(other) => with_agy_backup(first, agy_usage(&other, &home, env)).await,
+        None => first,
+    };
+
+    // agy refreshes an expired token in the copy; the T3 file stays as T3 left it
+    let access = fs::read_to_string(&copy)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .as_ref()
+        .or(Some(&token))
+        .and_then(|t| t.pointer("/token/access_token").and_then(Value::as_str).map(str::to_string))
+        .filter(|a| !a.is_empty());
+    drop(home);
+
+    let api = agy_client(client, env);
+    let code_assist = load_code_assist(&api, access.as_deref()).await;
+    let plan = code_assist.as_ref().and_then(antigravity_plan);
+
+    let agy_failed = match usage {
+        Ok(result) => return Ok(ProviderUsage { email, plan, ..result }),
+        Err(error) => error,
+    };
+
+    // The per-model API can only supply one window. Use it as a last resort.
+    let (Some(access), Some(lca)) = (access, code_assist) else {
+        return Err(agy_failed);
+    };
+    if ["currentTier", "paidTier"].iter().all(|k| lca.get(*k).map_or(true, Value::is_null)) {
+        return Err(agy_failed);
+    }
+    let project = lca
+        .get("cloudaicompanionProject")
+        .and_then(|p| p.as_str().or_else(|| p.get("id").and_then(Value::as_str)))
+        .filter(|p| !p.is_empty())
+        .unwrap_or("aicode-consumers");
+    let Some(quota) = code_assist_call(&api, &access, RETRIEVE_USER_QUOTA, json!({ "project": project })).await else {
+        return Err(agy_failed);
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let Some(window) = quota_gemini_window(&quota, now) else {
+        return Err(agy_failed);
+    };
+    Ok(ProviderUsage { email, plan, credits: None, windows: vec![window], raw: quota })
+}
+
+/// Poll the second CLI only for missing windows or a client failure. Keep the
+/// windows and raw data from one response, even if neither client has both.
+async fn with_agy_backup(
+    first: Result<ProviderUsage, String>,
+    backup: impl std::future::Future<Output = Result<ProviderUsage, String>>,
+) -> Result<ProviderUsage, String> {
+    let count = match &first {
+        Ok(usage) if usage.windows.len() == AGY_WINDOWS.len() => return first,
+        Ok(usage) => usage.windows.len(),
+        Err(error) => {
+            let lower = error.to_lowercase();
+            if ["not signed in", "429", "rate limit"].iter().any(|s| lower.contains(s)) {
+                return first;
+            }
+            0
+        }
+    };
+    match backup.await {
+        Ok(usage) if usage.windows.len() > count => Ok(usage),
+        _ => first,
+    }
+}
+
+async fn agy_usage(binary: &Path, home: &AgyHome, env: &[(String, String)]) -> Result<ProviderUsage, String> {
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(["usage", "--json"]);
+    for key in AGY_SCRUBBED_ENV {
+        cmd.env_remove(key);
+    }
+    cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env("HOME", &home.0)
+        .env("USERPROFILE", &home.0)
+        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+        .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let child = cmd.spawn().map_err(|e| format!("agy: {e} — install Antigravity in T3 Code"))?;
+    let out = tokio::time::timeout(AGY_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "agy usage timed out (25 s)".to_string())?
+        .map_err(|e| format!("agy: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    parse_agy_usage(&stdout, &stderr)
+}
+
+fn parse_agy_usage(stdout: &str, stderr: &str) -> Result<ProviderUsage, String> {
+    let data = stdout
+        .find('{')
+        .and_then(|at| serde_json::from_str::<Value>(stdout[at..].trim()).ok())
+        .filter(|v| v.get("status").and_then(Value::as_str) == Some("SUCCESS"));
+    if let Some(data) = data {
+        let windows = antigravity_windows(&data);
+        if windows.is_empty() {
+            return Err("agy usage: no quota buckets in the answer".into());
+        }
+        let raw = data.pointer("/command/data").cloned().unwrap_or(Value::Null);
+        return Ok(ProviderUsage { windows, raw, ..ProviderUsage::default() });
+    }
+    Err(agy_error(if stderr.trim().is_empty() { stdout } else { stderr }))
+}
+
+/// `loadCodeAssist`: the account's tiers and Code Assist project (best effort).
+async fn load_code_assist(api: &reqwest::Client, access: Option<&str>) -> Option<Value> {
+    code_assist_call(api, access?, LOAD_CODE_ASSIST, json!({ "metadata": { "ideType": "ANTIGRAVITY" } })).await
+}
+
+/// Generous: behind a slow Antigravity unlocker route one call takes 7-8 s.
+const CODE_ASSIST_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn code_assist_call(api: &reqwest::Client, access: &str, url: &str, body: Value) -> Option<Value> {
+    let resp = api
+        .post(url)
+        .bearer_auth(access)
+        .header("User-Agent", AGY_USER_AGENT)
+        .timeout(CODE_ASSIST_TIMEOUT)
+        .json(&body)
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success())?;
+    resp.json::<Value>().await.ok()
 }
 
 #[cfg(test)]
@@ -386,6 +837,34 @@ mod tests {
     }
 
     #[test]
+    fn codex_window_labels_and_kinds_by_length() {
+        assert_eq!(window_label(5 * 3600, ""), "Session (5h)");
+        assert_eq!(window_label(604_800, ""), "Weekly");
+        assert_eq!(window_label(30 * 86400, ""), "Monthly");
+        assert_eq!(window_label(24 * 3600, "x "), "x 24h");
+        assert_eq!(codex_window_kind(5 * 3600).as_deref(), Some("session"));
+        assert_eq!(codex_window_kind(604_800).as_deref(), Some("weekly_all"));
+        assert_eq!(codex_window_kind(30 * 86400).as_deref(), Some("monthly"));
+        assert_eq!(codex_window_kind(24 * 3600), None);
+    }
+
+    #[test]
+    fn codex_plan_badges() {
+        assert_eq!(codex_plan_name("self_serve_business_prolite"), "Business ProLite");
+        assert_eq!(codex_plan_name("pro"), "Pro");
+        assert_eq!(codex_plan_name("enterprise"), "Enterprise");
+        assert_eq!(codex_plan_name("free"), "Free");
+        assert_eq!(codex_plan_name("edu_plus_trial"), "Edu Plus Trial");
+    }
+
+    #[test]
+    fn codex_refused_token_reads_as_dead_login() {
+        assert!(usage_http_error(401).contains("sign in to Codex"));
+        assert!(usage_http_error(403).contains("sign in to Codex"));
+        assert_eq!(usage_http_error(500), "usage: HTTP 500");
+    }
+
+    #[test]
     fn legacy_claude_limits_have_kinds_without_fabricated_zero() {
         let windows = claude_windows(&json!({
             "five_hour": {"utilization": 5},
@@ -394,5 +873,144 @@ mod tests {
         assert_eq!(windows[0].kind.as_deref(), Some("session"));
         assert_eq!(windows[1].kind.as_deref(), Some("weekly_all"));
         assert!(claude_windows(&json!({"five_hour": {}, "seven_day": {"utilization": null}})).is_empty());
+    }
+
+    #[test]
+    fn agy_prefers_standalone_for_quotas_but_respects_explicit_binary() {
+        let bundled = Path::new("t3/agy");
+        let installed = Path::new("standalone/agy");
+        let explicit = Path::new("custom/agy");
+        assert_eq!(
+            agy_order(None, Some(installed), Some(bundled)),
+            (installed.to_owned(), Some(bundled.to_owned()))
+        );
+        assert_eq!(
+            agy_order(Some(explicit), Some(installed), Some(bundled)),
+            (explicit.to_owned(), None)
+        );
+        assert_eq!(agy_order(None, None, Some(bundled)), (bundled.to_owned(), None));
+        assert_eq!(agy_order(None, Some(installed), None), (installed.to_owned(), None));
+        assert_eq!(agy_order(None, None, None), (AGY_EXE.into(), None));
+    }
+
+    /// `agy usage --json` as received on 2026-12-09 (description texts shortened).
+    const AGY_USAGE: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t85%\n","duration_seconds":0,"num_turns":0,"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.8511307835578918,"reset_time":"2026-12-15T12:12:17Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8215133547782898,"reset_time":"2026-12-08T22:12:17Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#;
+
+    #[tokio::test]
+    async fn agy_recovers_both_gemini_windows_before_using_per_model_quota() {
+        let failed = parse_agy_usage("", "Error: Eligibility check failed: not currently available in your location");
+        let answer = with_agy_backup(failed, async { parse_agy_usage(AGY_USAGE, "") }).await.unwrap();
+        assert_eq!(answer.windows.len(), 2);
+        assert_eq!(answer.windows[1].kind.as_deref(), Some("weekly_all"));
+        assert_eq!(answer.raw["groups"][0]["buckets"][0]["id"], "gemini-weekly");
+
+        let partial = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.86}]}]}}}"#;
+        let retry = with_agy_backup(parse_agy_usage(partial, ""), async { parse_agy_usage(AGY_USAGE, "") }).await;
+        assert_eq!(retry.unwrap().windows.len(), 2);
+        let kept = with_agy_backup(parse_agy_usage(partial, ""), async { Err("timeout".into()) }).await;
+        assert_eq!(kept.unwrap().windows[0].percent, 14.0);
+    }
+
+    #[tokio::test]
+    async fn agy_skips_backup_for_complete_answers_login_errors_and_rate_limits() {
+        let complete = parse_agy_usage(AGY_USAGE, "");
+        let result = with_agy_backup(complete, async { panic!("duplicate request") }).await.unwrap();
+        assert_eq!(result.windows.len(), 2);
+        for error in ["Error: not logged in", "Error: 429", "Rate limit exceeded"] {
+            let failed = parse_agy_usage("", error);
+            let result = with_agy_backup(failed, async { panic!("unexpected retry") }).await;
+            assert_eq!(result.unwrap_err(), agy_error(error));
+        }
+    }
+
+    #[test]
+    fn antigravity_usage_is_the_two_gemini_windows_only() {
+        let windows = antigravity_windows(&serde_json::from_str(AGY_USAGE).unwrap());
+        let labels: Vec<&str> = windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["Session (5h)", "Weekly"], "no Claude/GPT buckets");
+        let kinds: Vec<&str> = windows.iter().map(|w| w.kind.as_deref().unwrap()).collect();
+        assert_eq!(kinds, ["session", "weekly_all"]);
+        assert_eq!(windows[0].percent, 17.8);
+        assert_eq!(windows[1].percent, 14.9);
+        assert_eq!(windows[0].resets_at, json!("2026-12-08T22:12:17Z"));
+        assert!(windows.iter().all(|w| w.scope == Some(json!("gemini"))));
+    }
+
+    #[test]
+    fn antigravity_used_up_and_broken_buckets() {
+        let data = json!({"command": {"data": {"groups": [{"buckets": [
+            {"id": "gemini-5h", "reset_time": "2026-12-09T03:00:00Z"},
+            {"id": "gemini-weekly", "reset_time": "1970-01-01T00:00:00Z"},
+            {"id": "3p-5h", "remaining_fraction": 0.5, "reset_time": "2026-12-09T03:00:00Z"}
+        ]}]}}});
+        let windows = antigravity_windows(&data);
+        assert_eq!(windows.len(), 1, "no fraction and no reset time: nothing to show");
+        assert_eq!((windows[0].label.as_str(), windows[0].percent), ("Session (5h)", 100.0));
+        assert!(antigravity_windows(&json!({"status": "SUCCESS"})).is_empty());
+    }
+
+    #[test]
+    fn rfc3339_to_unix_seconds() {
+        assert_eq!(rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(rfc3339_secs("2026-12-13T03:10:09Z"), Some(1_797_131_409));
+        assert_eq!(rfc3339_secs("2026-12-13T10:10:09.25+07:00"), Some(1_797_131_409));
+        assert_eq!(rfc3339_secs("2024-02-29T12:00:00Z"), Some(1_709_208_000));
+        assert_eq!(rfc3339_secs("soon"), None);
+    }
+
+    /// `retrieveUserQuota` for Antigravity Softmax on 2026-12-09 (one bucket per model).
+    fn softmax_quota(fraction: Value, reset: &str) -> Value {
+        json!({"buckets": [
+            {"resetTime": "2026-12-09T01:03:55Z", "tokenType": "WTUS", "modelId": "claude-opus-5-5-high", "remainingFraction": 0.01},
+            {"resetTime": reset, "tokenType": "WTUS", "modelId": "gemini-3-flash", "remainingFraction": fraction},
+            {"resetTime": reset, "tokenType": "WTUS", "modelId": "gemini-4-hydrogen-sonar", "remainingFraction": fraction},
+            {"tokenType": "WTUS", "modelId": "tab_flash_lite_preview", "remainingFraction": 1}
+        ]})
+    }
+
+    #[test]
+    fn quota_fallback_reads_the_gemini_window_by_its_reset() {
+        let now = rfc3339_secs("2026-12-08T19:40:00Z").unwrap();
+        let weekly = quota_gemini_window(&softmax_quota(json!(0.0656), "2026-12-13T03:10:09Z"), now).unwrap();
+        assert_eq!((weekly.label.as_str(), weekly.kind.as_deref(), weekly.percent), ("Weekly", Some("weekly_all"), 93.4));
+        assert_eq!(weekly.resets_at, json!("2026-12-13T03:10:09Z"));
+        assert_eq!(weekly.scope, Some(json!("gemini")), "Claude buckets are ignored");
+
+        let session = quota_gemini_window(&softmax_quota(json!(0.7328116), "2026-12-08T22:12:17Z"), now).unwrap();
+        assert_eq!((session.label.as_str(), session.kind.as_deref(), session.percent), ("Session (5h)", Some("session"), 26.7));
+
+        let untouched = quota_gemini_window(&softmax_quota(json!(1), "1970-01-01T00:00:00Z"), now).unwrap();
+        assert_eq!((untouched.label.as_str(), untouched.percent, untouched.resets_at.clone()), ("Weekly", 0.0, Value::Null));
+
+        let used_up = json!({"buckets": [{"modelId": "gemini-3-flash", "resetTime": "2026-12-13T03:10:09Z"}]});
+        assert_eq!(quota_gemini_window(&used_up, now).unwrap().percent, 100.0);
+        assert!(quota_gemini_window(&json!({"buckets": [{"modelId": "claude-opus-5-5-high", "remainingFraction": 0.5}]}), now).is_none());
+        assert!(quota_gemini_window(&json!({"error": {"code": 403}}), now).is_none());
+    }
+
+    #[test]
+    fn antigravity_plan_badges() {
+        let ultra = json!({"currentTier": {"id": "free-tier", "name": "Antigravity"},
+                           "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}});
+        assert_eq!(antigravity_plan(&ultra).as_deref(), Some("Ultra"));
+        let pro = json!({"currentTier": {"id": "standard-tier"}, "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}});
+        assert_eq!(antigravity_plan(&pro).as_deref(), Some("Pro"));
+        let free = json!({"currentTier": {"id": "free-tier", "name": "Antigravity"}, "paidTier": null});
+        assert_eq!(antigravity_plan(&free).as_deref(), Some("Free"));
+        let empty_paid = json!({"currentTier": {"id": "free-tier"}, "paidTier": {}});
+        assert_eq!(antigravity_plan(&empty_paid).as_deref(), Some("Free"));
+        let other = json!({"currentTier": {"id": "standard-tier", "name": "Antigravity Standard"}});
+        assert_eq!(antigravity_plan(&other).as_deref(), Some("Antigravity Standard"));
+        assert_eq!(antigravity_plan(&json!({})), None);
+    }
+
+    #[test]
+    fn antigravity_errors_read_as_dead_login_or_short_reason() {
+        assert_eq!(agy_error("Error: not logged in"), "not signed in — connect account in T3 Code");
+        assert_eq!(agy_error("oauth2: \"invalid_grant\""), "not signed in — connect account in T3 Code");
+        assert!(agy_error("Error: Eligibility check failed: ... because it is not currently available in your location.")
+            .contains("not available in your location"));
+        assert_eq!(agy_error("\n  Error: boom\nmore"), "agy usage: boom");
+        assert_eq!(agy_error(""), "agy usage: no output");
     }
 }

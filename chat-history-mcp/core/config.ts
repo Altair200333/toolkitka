@@ -26,22 +26,36 @@ export interface SourceRootDef {
   label: string;
 }
 
-/** Claude Code config dirs in home: ~/.claude plus any ~/.claude-<name> (a CLAUDE_CONFIG_DIR
- *  per profile), each one only if it has a projects/ folder. rootId and label derive from
- *  the dir name — the archive keys data by rootId, so they must never change for a dir. */
-function claudeRoots(): SourceRootDef[] {
-  let names: string[];
+/** Names of the folders in `dir`, sorted; none if it cannot be read. */
+function folderNames(dir: string): string[] {
   try {
-    names = readdirSync(home);
+    return readdirSync(dir).sort();
   } catch {
     return [];
   }
-  return names
-    .filter((n) => (n === '.claude' || n.startsWith('.claude-')) && existsSync(join(home, n, 'projects')))
-    .sort()
+}
+
+/** Claude Code config dirs in home: ~/.claude plus any ~/.claude-<name> (a CLAUDE_CONFIG_DIR
+ *  per profile), each one only if it has a projects/ folder. rootId and label derive from
+ *  the dir name — the archive keys data by rootId, so they must never change for a dir. */
+export function claudeRoots(dir = home): SourceRootDef[] {
+  return folderNames(dir)
+    .filter((n) => (n === '.claude' || n.startsWith('.claude-')) && existsSync(join(dir, n, 'projects')))
     .map((n): SourceRootDef => {
       const name = n === '.claude' ? 'main' : n.slice('.claude-'.length);
-      return { rootId: `claude:${name}`, app: 'claude', rootPath: join(home, n), label: `Claude Code (${name})` };
+      return { rootId: `claude:${name}`, app: 'claude', rootPath: join(dir, n), label: `Claude Code (${name})` };
+    });
+}
+
+/** Codex homes: ~/.codex plus any ~/.codex-<name> (a CODEX_HOME per account) that has a
+ *  sessions/ folder. ~/.codex keeps its old rootId and label, so archived sessions stay put. */
+export function codexRoots(dir = home): SourceRootDef[] {
+  return folderNames(dir)
+    .filter((n) => n === '.codex' || (n.startsWith('.codex-') && existsSync(join(dir, n, 'sessions'))))
+    .map((n): SourceRootDef => {
+      if (n === '.codex') return { rootId: 'codex:main', app: 'codex', rootPath: join(dir, n), label: 'Codex CLI' };
+      const name = n.slice('.codex-'.length);
+      return { rootId: `codex:${name}`, app: 'codex', rootPath: join(dir, n), label: `Codex CLI (${name})` };
     });
 }
 
@@ -51,7 +65,7 @@ function claudeRoots(): SourceRootDef[] {
  *  appends to its own transcript). */
 export const sourceRoots: SourceRootDef[] = process.env.CHAT_SOURCE_ROOTS_JSON ? JSON.parse(process.env.CHAT_SOURCE_ROOTS_JSON) : [
   ...claudeRoots(),
-  { rootId: 'codex:main', app: 'codex', rootPath: join(home, '.codex'), label: 'Codex CLI' },
+  ...codexRoots(),
   { rootId: 'opencode:live', app: 'opencode', rootPath: join(home, '.local/share/opencode'), label: 'OpenCode' },
   { rootId: 't3:state', app: 't3', rootPath: join(home, '.t3/userdata'), label: 't3 code' },
 ];

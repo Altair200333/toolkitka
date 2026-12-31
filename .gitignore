@@ -10,6 +10,7 @@ chat-history-mcp/test/tmp/
 
 # Router runtime: the built binary, the real config and its state (logs, chat copies)
 claude-router/bin/
+codex-router/bin/
 router.json
 
 # Local settings

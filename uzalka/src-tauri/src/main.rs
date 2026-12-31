@@ -214,16 +214,7 @@ fn update_tray(app: &AppHandle, snapshot: &Snapshot) {
         .collect();
     // Overall usage across accounts: average of each account's main weekly
     // limit (sum of used percents normalized to the combined capacity).
-    let weekly: Vec<f64> = visible
-        .iter()
-        .filter_map(|a| {
-            a.windows
-                .iter()
-                .find(|w| w.label == "Weekly")
-                .or_else(|| a.windows.iter().find(|w| w.label.starts_with("Weekly")))
-                .map(|w| w.percent)
-        })
-        .collect();
+    let weekly: Vec<f64> = visible.iter().filter_map(|a| main_weekly(&a.windows)).collect();
     let percent = if weekly.is_empty() {
         None
     } else {
@@ -242,6 +233,7 @@ fn update_tray(app: &AppHandle, snapshot: &Snapshot) {
         let kind = match a.kind {
             Kind::Claude => "Claude",
             Kind::Codex => "Codex",
+            Kind::Antigravity => "Antigravity",
         };
         if a.windows.is_empty() {
             let e = a.error.as_deref().unwrap_or("no data");
@@ -272,9 +264,23 @@ fn update_tray(app: &AppHandle, snapshot: &Snapshot) {
     }
 }
 
+/// The percent of an account's main weekly limit (by label, or by its `weekly_all` kind).
+fn main_weekly(windows: &[providers::UsageWindow]) -> Option<f64> {
+    windows
+        .iter()
+        .find(|w| w.label == "Weekly" || w.kind.as_deref() == Some("weekly_all"))
+        .or_else(|| windows.iter().find(|w| w.label.starts_with("Weekly")))
+        .map(|w| w.percent)
+}
+
 /// A login problem of one config dir only; a twin dir may still be signed in.
 fn login_error(e: &str) -> bool {
-    e.contains("run /login") || e.starts_with("credentials:")
+    e.contains("run /login")
+        || e.starts_with("credentials:")
+        || e.contains("sign in to Codex")
+        || e.starts_with("auth.json:")
+        || e.contains("connect account in T3 Code")
+        || e.starts_with("oauth token:")
 }
 
 /// Whether an attempt through the next dir of an account replaces the result
@@ -369,6 +375,9 @@ async fn refresh_all(app: &AppHandle) {
                         match acc.kind {
                             Kind::Claude => providers::fetch_claude(&client, &dir).await,
                             Kind::Codex => providers::fetch_codex(&client, &dir).await,
+                            Kind::Antigravity => {
+                                providers::fetch_antigravity(&client, &dir, acc.binary_path.as_deref(), &acc.env).await
+                            }
                         }
                     };
                     if attempt.is_ok() && config::account_key(&dir, acc.kind) != acc.account_key {
@@ -508,7 +517,9 @@ async fn add_custom_path(app: AppHandle, path: String) -> Result<(), String> {
         return Err("Folder not found".into());
     }
     if config::detect_kind(dir).is_none() {
-        return Err("No .credentials.json (Claude) or auth.json (Codex) in this folder".into());
+        return Err(
+            "No .credentials.json (Claude), auth.json (Codex), or antigravity-oauth-token found in this folder".into(),
+        );
     }
     let mut cfg = config::load_config();
     if !cfg.custom_paths.contains(&path) {
@@ -815,6 +826,8 @@ mod tests {
             hidden: false,
             duplicate_of: None,
             fallbacks: Vec::new(),
+            binary_path: None,
+            env: Vec::new(),
         }
     }
 
@@ -898,6 +911,24 @@ mod tests {
     }
 
     #[test]
+    fn tray_takes_the_main_weekly_window_of_every_provider() {
+        let w = |label: &str, kind: Option<&str>, percent: f64| providers::UsageWindow {
+            label: label.into(),
+            percent,
+            kind: kind.map(str::to_string),
+            scope: None,
+            resets_at: Value::Null,
+        };
+        let antigravity = [w("Session (5h)", Some("session"), 18.0), w("Weekly", Some("weekly_all"), 15.0)];
+        assert_eq!(main_weekly(&antigravity), Some(15.0));
+        assert_eq!(main_weekly(&[w("7d", Some("weekly_all"), 9.0)]), Some(9.0), "found by kind alone");
+        let claude = [w("Session (5h)", Some("session"), 5.0), w("Weekly · Fable", Some("weekly_scoped"), 70.0), w("Weekly", Some("weekly_all"), 20.0)];
+        assert_eq!(main_weekly(&claude), Some(20.0));
+        assert_eq!(main_weekly(&[w("Weekly · Fable", None, 7.0)]), Some(7.0));
+        assert_eq!(main_weekly(&[w("Session (5h)", Some("session"), 1.0)]), None);
+    }
+
+    #[test]
     fn signed_out_primary_does_not_hide_a_twins_error() {
         let signed_out: Result<providers::ProviderUsage, String> =
             Err("signed out — run /login in Claude Code with this account".into());
@@ -906,6 +937,9 @@ mod tests {
         assert!(twin_takes_over(None, false), "the primary's own attempt is always kept");
         assert!(twin_takes_over(Some(&signed_out), false));
         assert!(twin_takes_over(Some(&Err("credentials: no accessToken".into())), false));
+        assert!(twin_takes_over(Some(&Err("usage: HTTP 401 — sign in to Codex with this account".into())), false));
+        assert!(twin_takes_over(Some(&Err("auth.json: The system cannot find the file specified.".into())), false));
+        assert!(twin_takes_over(Some(&Err("not signed in — connect account in T3 Code".into())), false));
         assert!(!twin_takes_over(Some(&limited), false), "a real account error stays");
         assert!(twin_takes_over(Some(&limited), true), "a success always wins");
     }
